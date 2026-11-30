@@ -50,6 +50,7 @@ from checker import (  # noqa: E402
 from bed_manager import (  # noqa: E402
     page_bed_management,
     extract_bed_records,
+    extract_inpatient_stays,
     save_bed_dataset,
 )
 
@@ -691,12 +692,16 @@ def build_sidebar(admin=True):
                         clear_cached_exports()
 
                         df_bed_new = extract_bed_records(df_raw)
+                        df_inpatients_new = extract_inpatient_stays(df_raw)
                         now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
-                        if not df_bed_new.empty:
-                            d_min = df_bed_new["START_DT"].min().strftime("%d/%m/%Y")
-                            d_max = df_bed_new["END_DT"].max().strftime("%d/%m/%Y")
-                            range_str = f"{d_min} → {d_max}"
-                            save_bed_dataset(df_bed_new, input_file.name)
+                        if not df_bed_new.empty or not df_inpatients_new.empty:
+                            if not df_bed_new.empty:
+                                d_min = df_bed_new["START_DT"].min().strftime("%d/%m/%Y")
+                                d_max = df_bed_new["END_DT"].max().strftime("%d/%m/%Y")
+                                range_str = f"{d_min} → {d_max}"
+                            else:
+                                range_str = ""
+                            save_bed_dataset(df_bed_new, input_file.name, df_inpatients=df_inpatients_new)
                             st.session_state.pop("bed_applied_filter", None)
                             st.session_state.pop("bed_selected_day", None)
                         else:
