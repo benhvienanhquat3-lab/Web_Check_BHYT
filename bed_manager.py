@@ -276,9 +276,10 @@ def load_bed_catalog(ref_path):
 
 
 # ======================= LƯU / TẢI DỮ LIỆU GIƯỜNG =======================
-def save_bed_dataset(df_bed, src_filename):
+def save_bed_dataset(df_bed, src_filename, df_inpatients=None):
     payload = {
         "df_bed": df_bed,
+        "df_inpatients": df_inpatients if df_inpatients is not None else pd.DataFrame(),
         "src_filename": src_filename,
         "updated_at": datetime.now().strftime("%d/%m/%Y %H:%M"),
     }
@@ -418,10 +419,85 @@ def extract_bed_records(df_raw):
 
     df["START_DT"] = parsed_starts
     df["END_DT"] = ends
+    df["NGAY_VAO_DT"] = [parse_bhyt_datetime(v, is_end=False) for v in df["NGAY_VAO"]]
+    df["NGAY_RA_DT"] = [parse_bhyt_datetime(v, is_end=True) for v in df["NGAY_RA"]]
     df["MISSING_KQ_HAS_RA"] = missing_kq_has_ra_flags
     df["IS_ESTIMATED_END"] = is_est_end_flags
     df = df[df["START_DT"].notna()].copy()
     return df.reset_index(drop=True)
+
+
+
+
+def extract_inpatient_stays(df_raw):
+    """
+    Quét toàn bộ file gốc (df_raw) để lấy danh sách BN thuộc các khoa có chữ 'Khoa' ở đầu
+    (bao gồm cả BN mới nhập viện nội trú chưa từng kê dòng MA_NHOM = 15 nào).
+    Khi đối chiếu ở build_bed_map_for_day sẽ lọc thêm theo danh mục khoa có giường PD
+    nên Khoa Khám bệnh tự động bị loại sạch.
+    """
+    if df_raw is None or df_raw.empty:
+        return pd.DataFrame()
+
+    df = df_raw.copy().fillna("")
+    for col in [
+        "MA_LK", "TENBENHNHAN", "NAM_SINH", "GIOI_TINH",
+        "MA_KHOA", "TEN_KHOA", "Khoa",
+        "NGAY_VAO", "NGAY_RA", "NGAY_TH_YL", "NGAY_YL",
+    ]:
+        if col not in df.columns:
+            df[col] = ""
+        df[col] = df[col].map(_clean_str)
+
+    # Lấy tên khoa từ TEN_KHOA (fallback sang cột Khoa nếu file dùng tên cột Khoa)
+    ten_khoa_series = df["TEN_KHOA"].where(df["TEN_KHOA"] != "", df["Khoa"])
+    mask_khoa = (df["MA_KHOA"] != "") & ten_khoa_series.str.lower().str.startswith("khoa")
+    df = df[mask_khoa].copy()
+    if df.empty:
+        return pd.DataFrame()
+
+    df["TEN_KHOA_STD"] = ten_khoa_series[mask_khoa]
+    df["GIOI_TINH_STD"] = df["GIOI_TINH"].map(_normalize_gender)
+
+    stays_map = {}
+    for _, r in df.iterrows():
+        p_key = r["MA_LK"] or r["TENBENHNHAN"]
+        if not p_key:
+            continue
+        vao_dt = (
+            parse_bhyt_datetime(r["NGAY_VAO"], is_end=False)
+            or parse_bhyt_datetime(r["NGAY_TH_YL"], is_end=False)
+            or parse_bhyt_datetime(r["NGAY_YL"], is_end=False)
+        )
+        ra_dt = parse_bhyt_datetime(r["NGAY_RA"], is_end=True)
+        if vao_dt is None:
+            continue
+
+        if p_key not in stays_map:
+            stays_map[p_key] = {
+                "KEY": p_key,
+                "MA_LK": r["MA_LK"],
+                "TENBENHNHAN": r["TENBENHNHAN"] or f"BN {r['MA_LK']}",
+                "NAM_SINH": r["NAM_SINH"],
+                "GIOI_TINH_STD": r["GIOI_TINH_STD"],
+                "MA_KHOA": r["MA_KHOA"],
+                "TEN_KHOA": r["TEN_KHOA_STD"],
+                "NGAY_VAO_DT": vao_dt,
+                "NGAY_RA_DT": ra_dt,
+            }
+        else:
+            obj = stays_map[p_key]
+            if vao_dt < obj["NGAY_VAO_DT"]:
+                obj["NGAY_VAO_DT"] = vao_dt
+            if ra_dt is not None and (obj["NGAY_RA_DT"] is None or ra_dt > obj["NGAY_RA_DT"]):
+                obj["NGAY_RA_DT"] = ra_dt
+            if r["MA_KHOA"]:
+                obj["MA_KHOA"] = r["MA_KHOA"]
+                obj["TEN_KHOA"] = r["TEN_KHOA_STD"]
+
+    if not stays_map:
+        return pd.DataFrame()
+    return pd.DataFrame(list(stays_map.values()))
 
 
 # ======================= KIỂM TRA TRÙNG GIƯỜNG TRONG 1 NGÀY =======================
@@ -485,7 +561,112 @@ def _group_bed_patients(occupants, day_start, end_of_day_limit):
     return grouped
 
 
-def build_bed_map_for_day(bed_catalog, df_day, day_start, day_end, day_str="", df_all=None):
+def _ensure_stay_dt_cols(df):
+    """Đảm bảo tương thích ngược với file _bed_latest.pkl cũ chưa có cột NGAY_VAO_DT / NGAY_RA_DT."""
+    if df is None or df.empty:
+        return df
+    if "NGAY_VAO_DT" not in df.columns:
+        df = df.copy()
+        df["NGAY_VAO_DT"] = [parse_bhyt_datetime(v, is_end=False) for v in df.get("NGAY_VAO", [""] * len(df))]
+    if "NGAY_RA_DT" not in df.columns:
+        df = df.copy()
+        df["NGAY_RA_DT"] = [parse_bhyt_datetime(v, is_end=True) for v in df.get("NGAY_RA", [""] * len(df))]
+    return df
+
+
+def _build_patient_stays(df_all, df_inpatients=None):
+    """
+    Tổng hợp đợt nằm viện theo từng bệnh nhân (MA_LK) từ toàn bộ dữ liệu giường:
+    - vao_date: ngày vào viện (ưu tiên NGAY_VAO_DT, fallback START_DT nhỏ nhất).
+    - ra_date: ngày ra viện (None nếu đang điều trị chưa có NGAY_RA).
+    - records: danh sách các lượt giường đã kê (sắp theo END_DT tăng dần) để tra ngược giường gần nhất.
+    """
+    stays = {}
+    if df_all is not None and not df_all.empty:
+        df_all = _ensure_stay_dt_cols(df_all)
+    else:
+        df_all = pd.DataFrame()
+    for _, r in df_all.iterrows():
+        p_key = r["MA_LK"] or r["TENBENHNHAN"]
+        if not p_key:
+            continue
+        st_dt = r["START_DT"]
+        en_dt = r["END_DT"]
+        vao_dt = r.get("NGAY_VAO_DT")
+        ra_dt = r.get("NGAY_RA_DT")
+        if pd.isna(vao_dt):
+            vao_dt = None
+        if pd.isna(ra_dt):
+            ra_dt = None
+
+        rec_info = {
+            "MA_KHOA": r["MA_KHOA"],
+            "TEN_KHOA": r.get("TEN_KHOA", ""),
+            "BED_CODE": str(r.get("MA_GIUONG_STD", "") or "").strip(),
+            "START_DT": st_dt,
+            "END_DT": en_dt,
+        }
+        if p_key not in stays:
+            stays[p_key] = {
+                "KEY": p_key,
+                "MA_LK": r["MA_LK"],
+                "TENBENHNHAN": r["TENBENHNHAN"] or f"BN {r['MA_LK']}",
+                "NAM_SINH": r.get("NAM_SINH", ""),
+                "GIOI_TINH": r.get("GIOI_TINH_STD", ""),
+                "vao_dt": vao_dt or st_dt,
+                "ra_dt": ra_dt,
+                "records": [rec_info],
+            }
+        else:
+            st_obj = stays[p_key]
+            st_obj["records"].append(rec_info)
+            cand_vao = vao_dt or st_dt
+            if cand_vao is not None and (st_obj["vao_dt"] is None or cand_vao < st_obj["vao_dt"]):
+                st_obj["vao_dt"] = cand_vao
+            if ra_dt is not None and (st_obj["ra_dt"] is None or ra_dt > st_obj["ra_dt"]):
+                st_obj["ra_dt"] = ra_dt
+
+    # Bổ sung BN nội trú mới vào (chưa từng kê dòng MA_NHOM = 15 nào)
+    if df_inpatients is not None and not df_inpatients.empty:
+        for _, r in df_inpatients.iterrows():
+            p_key = str(r.get("KEY") or r.get("MA_LK") or r.get("TENBENHNHAN") or "").strip()
+            if not p_key:
+                continue
+            vao_dt = r.get("NGAY_VAO_DT")
+            ra_dt = r.get("NGAY_RA_DT")
+            if pd.isna(vao_dt):
+                vao_dt = None
+            if pd.isna(ra_dt):
+                ra_dt = None
+
+            if p_key not in stays:
+                stays[p_key] = {
+                    "KEY": p_key,
+                    "MA_LK": str(r.get("MA_LK", "") or ""),
+                    "TENBENHNHAN": str(r.get("TENBENHNHAN", "") or f"BN {p_key}"),
+                    "NAM_SINH": str(r.get("NAM_SINH", "") or ""),
+                    "GIOI_TINH": str(r.get("GIOI_TINH_STD", "") or ""),
+                    "MA_KHOA": str(r.get("MA_KHOA", "") or ""),
+                    "TEN_KHOA": str(r.get("TEN_KHOA", "") or ""),
+                    "vao_dt": vao_dt,
+                    "ra_dt": ra_dt,
+                    "records": [],
+                    "no_bed_ever": True,
+                }
+            else:
+                st_obj = stays[p_key]
+                if vao_dt is not None and (st_obj["vao_dt"] is None or vao_dt < st_obj["vao_dt"]):
+                    st_obj["vao_dt"] = vao_dt
+                if ra_dt is not None and (st_obj["ra_dt"] is None or ra_dt > st_obj["ra_dt"]):
+                    st_obj["ra_dt"] = ra_dt
+
+    for st_obj in stays.values():
+        if st_obj["records"]:
+            st_obj["records"].sort(key=lambda x: (x["END_DT"], x["START_DT"]))
+    return stays
+
+
+def build_bed_map_for_day(bed_catalog, df_day, day_start, day_end, day_str="", df_all=None, patient_stays=None):
     """
     Tính sơ đồ giường & toàn bộ cảnh báo cho ĐÚNG 1 NGÀY:
     - Trùng giờ 2 BN trên cùng giường (kể cả Nam - Nữ nằm chung)
@@ -503,6 +684,7 @@ def build_bed_map_for_day(bed_catalog, df_day, day_start, day_end, day_str="", d
     missing_kq_rows = []
     gap_rows = []
     sl_warning_rows = []
+    missing_bed_rows = []
 
     end_of_day_limit = datetime.combine(day_end.date(), dt_time(23, 59))
     khoa_name_lookup = {d["MA_KHOA"]: d["TEN_KHOA"] for d in bed_catalog}
@@ -859,6 +1041,74 @@ def build_bed_map_for_day(bed_catalog, df_day, day_start, day_end, day_str="", d
                         d["single"] = max(0, d["single"] - 1)
                         d["shared"] += 1
 
+    # ----- SOÁT BN TẠI VIỆN NHƯNG THIẾU Y LỆNH GIƯỜNG TRONG NGÀY -----
+    if patient_stays is None and df_all is not None and not df_all.empty:
+        patient_stays = _build_patient_stays(df_all)
+
+    missing_by_khoa = {}
+    if patient_stays:
+        cur_date = day_start.date()
+        allowed_khoas = {d["MA_KHOA"] for d in bed_catalog}
+        for p_key, st_obj in patient_stays.items():
+            if p_key in patient_all_recs:
+                continue  # Đã có ít nhất 1 y lệnh giường phủ qua ngày cur_date
+            vao_dt = st_obj.get("vao_dt")
+            ra_dt = st_obj.get("ra_dt")
+            if vao_dt is None:
+                continue
+            if vao_dt.date() > cur_date:
+                continue
+            if ra_dt is not None and ra_dt.date() < cur_date:
+                continue
+
+            # BN thực tế đang có mặt tại viện trong ngày cur_date nhưng không có y lệnh giường!
+            if not st_obj["records"]:
+                mk = st_obj.get("MA_KHOA", "")
+                if allowed_khoas and mk not in allowed_khoas:
+                    continue
+                tk = khoa_name_lookup.get(mk, st_obj.get("TEN_KHOA") or mk)
+                last_bed_disp = "(Chưa kê lần nào)"
+                last_end_str = "Chưa có phiếu giường"
+                if ra_dt is None:
+                    status_txt = "🆕 Mới vào (chưa kê giường lần nào)"
+                    ra_str = "Chưa ra viện"
+                else:
+                    status_txt = "🟠 Đã ra viện (chưa kê giường lần nào)"
+                    ra_str = ra_dt.strftime("%d/%m/%Y %H:%M")
+            else:
+                prev_recs = [r for r in st_obj["records"] if r["END_DT"] < day_start]
+                last_rec = prev_recs[-1] if prev_recs else st_obj["records"][-1]
+                mk = last_rec["MA_KHOA"]
+                if allowed_khoas and mk not in allowed_khoas:
+                    continue
+                tk = khoa_name_lookup.get(mk, last_rec.get("TEN_KHOA") or mk)
+                last_bed_disp = (last_rec.get("BED_CODE") or "(Chưa gán)") if prev_recs else "(Chưa có)"
+                last_end_str = last_rec["END_DT"].strftime("%d/%m/%Y %H:%M") if prev_recs else "Chưa có phiếu trước đó"
+                if ra_dt is None:
+                    status_txt = "🔴 Đang ĐT (chưa kê nối tiếp)"
+                    ra_str = "Chưa ra viện"
+                else:
+                    status_txt = "🟠 Đã ra viện (khuyết ngày ở giữa)"
+                    ra_str = ra_dt.strftime("%d/%m/%Y %H:%M")
+
+            missing_by_khoa[mk] = missing_by_khoa.get(mk, 0) + 1
+            missing_bed_rows.append({
+                "Ngày": day_str,
+                "Mã khoa": mk,
+                "Tên khoa": tk,
+                "Tên bệnh nhân": _format_patient_short_label(st_obj),
+                "Trạng thái": status_txt,
+                "Ngày vào": vao_dt.strftime("%d/%m/%Y %H:%M"),
+                "Ngày ra": ra_str,
+                "Giường gần nhất": last_bed_disp,
+                "Kết thúc giường gần nhất": last_end_str,
+            })
+
+    for d in dept_results:
+        m_cnt = missing_by_khoa.get(d["ma_khoa"], 0)
+        d["missing_bed_patients"] = m_cnt
+        d["total_inpatients"] = d["actual_patients"] + m_cnt
+
     df_ov = pd.DataFrame(overlap_rows)
     if not df_ov.empty:
         def _ov_prio(msg):
@@ -873,6 +1123,10 @@ def build_bed_map_for_day(bed_catalog, df_day, day_start, day_end, day_str="", d
         df_ov["_prio"] = df_ov["Cảnh báo"].apply(_ov_prio)
         df_ov = df_ov.sort_values(by=["_prio", "Mã khoa", "Mã giường"]).drop(columns=["_prio"]).reset_index(drop=True)
 
+    df_missing_bed = pd.DataFrame(missing_bed_rows)
+    if not df_missing_bed.empty:
+        df_missing_bed = df_missing_bed.sort_values(by=["Mã khoa", "Trạng thái", "Tên bệnh nhân"]).reset_index(drop=True)
+
     return (
         dept_results,
         pd.DataFrame(detail_rows),
@@ -881,6 +1135,7 @@ def build_bed_map_for_day(bed_catalog, df_day, day_start, day_end, day_str="", d
         pd.DataFrame(missing_kq_rows),
         pd.DataFrame(gap_rows),
         pd.DataFrame(sl_warning_rows),
+        df_missing_bed,
     )
 
 
@@ -892,6 +1147,7 @@ def _build_excel_bytes(
     df_missing_kq=None,
     df_gaps=None,
     df_sl_warn=None,
+    df_missing_bed=None,
 ):
     buf = BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
@@ -906,6 +1162,8 @@ def _build_excel_bytes(
             df_gaps.to_excel(writer, sheet_name="Ho_Khung_Gio", index=False)
         if df_sl_warn is not None and not df_sl_warn.empty:
             df_sl_warn.to_excel(writer, sheet_name="Nguoc_SL_Giuong", index=False)
+        if df_missing_bed is not None and not df_missing_bed.empty:
+            df_missing_bed.to_excel(writer, sheet_name="Thieu_Y_Lenh_Giuong", index=False)
     buf.seek(0)
     return buf.getvalue()
 
@@ -1149,16 +1407,23 @@ def _render_dept_grid(dept, status_filter, search_kw, key_prefix="d", day_str=""
     if not visible_beds:
         return
 
-    bn_thucte = dept.get("actual_patients", 0)
+    bn_co_giuong = dept.get("actual_patients", 0)
+    bn_thieu = dept.get("missing_bed_patients", 0)
+    bn_tai_vien = dept.get("total_inpatients", bn_co_giuong + bn_thieu)
     tot_pd = dept.get("total_approved", dept["total"])
-    pct = (bn_thucte / tot_pd * 100) if tot_pd else 0.0
+    pct = (bn_tai_vien / tot_pd * 100) if tot_pd else 0.0
+    thieu_html = (
+        f'<span style="color:#DC2626;background:#FEF2F2;padding:1px 6px;border-radius:5px;border:1px solid #FCA5A5;">'
+        f'⚠️ Thiếu YL giường: <b>{bn_thieu}</b></span>'
+        if bn_thieu > 0 else ""
+    )
     st.markdown(
         f"""
         <div class="bed-dept-header-bar">
             <div class="bed-dept-title">🏥 {html.escape(dept['ten_khoa'])} ({html.escape(dept['ma_khoa'])})</div>
             <div class="bed-dept-meta">
-                <span>BN thực tế / Giường PD: <b>{bn_thucte}/{tot_pd}</b></span>
-                <span style="color:#15803D;">Trống: <b>{dept['empty']}</b></span>
+                <span>Tại viện: <b>{bn_tai_vien}</b> (Có giường: <b>{bn_co_giuong}/{tot_pd}</b>)</span>{thieu_html}
+             <span style="color:#15803D;">Trống: <b>{dept['empty']}</b></span>
                 <span style="color:#1D4ED8;">Nằm riêng: <b>{dept['single']}</b></span>
                 <span style="color:#B91C1C;">Trùng / Ghép: <b>{dept['shared']}</b></span>
                 <span>Công suất: <b>{pct:.1f}%</b></span>
@@ -1295,7 +1560,10 @@ def _compute_daily_packs_cached(
     all_missing_kq_frames = []
     all_gap_frames = []
     all_sl_warn_frames = []
+    all_missing_bed_frames = []
     all_summary_rows = []
+    df_inpatients_all = saved.get("df_inpatients") if saved else None
+    patient_stays = _build_patient_stays(df_bed_all, df_inpatients=df_inpatients_all)
 
     for offset in range(total_days):
         cur_d = tu_ngay + timedelta(days=offset)
@@ -1316,7 +1584,10 @@ def _compute_daily_packs_cached(
             day_missing_kq,
             day_gaps,
             day_sl_warn,
-        ) = build_bed_map_for_day(cat_view, df_day, d_start, d_end, day_str=date_str, df_all=df_bed_all)
+            day_missing_bed,
+        ) = build_bed_map_for_day(
+            cat_view, df_day, d_start, d_end, day_str=date_str, df_all=df_bed_all, patient_stays=patient_stays
+        )
 
         day_n_ov = len(day_ov)
         if not day_ov.empty:
@@ -1337,6 +1608,7 @@ def _compute_daily_packs_cached(
             "missing_kq": day_missing_kq,
             "gaps": day_gaps,
             "sl_warn": day_sl_warn,
+            "missing_bed": day_missing_bed,
             "n_ov": day_n_ov,
             "n_mixed": day_n_mixed,
             "n_multi_bed": day_n_multi_bed,
@@ -1356,19 +1628,25 @@ def _compute_daily_packs_cached(
             all_gap_frames.append(day_gaps)
         if not day_sl_warn.empty:
             all_sl_warn_frames.append(day_sl_warn)
+        if not day_missing_bed.empty:
+            all_missing_bed_frames.append(day_missing_bed)
         for d in day_depts:
             tot_pd = d["total_approved"]
             bn_tt = d["actual_patients"]
+            bn_thieu = d.get("missing_bed_patients", 0)
+            bn_tai_vien = d.get("total_inpatients", bn_tt + bn_thieu)
             all_summary_rows.append({
                 "Ngày": date_str,
                 "Mã khoa": d["ma_khoa"],
                 "Tên khoa": d["ten_khoa"],
-                "BN thực tế": bn_tt,
+                "BN tại viện": bn_tai_vien,
+                "BN có giường": bn_tt,
+                "Thiếu YL giường": bn_thieu,
                 "Giường phê duyệt": tot_pd,
                 "Giường trống": d["empty"],
                 "Nằm riêng": d["single"],
                 "Trùng / Ghép": d["shared"],
-                "Công suất (%)": round(bn_tt / tot_pd * 100, 1) if tot_pd else 0,
+                "Công suất (%)": round(bn_tai_vien / tot_pd * 100, 1) if tot_pd else 0,
             })
 
     df_all_ov = pd.concat(all_ov_frames, ignore_index=True) if all_ov_frames else pd.DataFrame()
@@ -1377,6 +1655,7 @@ def _compute_daily_packs_cached(
     df_all_missing_kq = pd.concat(all_missing_kq_frames, ignore_index=True) if all_missing_kq_frames else pd.DataFrame()
     df_all_gaps = pd.concat(all_gap_frames, ignore_index=True) if all_gap_frames else pd.DataFrame()
     df_all_sl_warn = pd.concat(all_sl_warn_frames, ignore_index=True) if all_sl_warn_frames else pd.DataFrame()
+    df_all_missing_bed = pd.concat(all_missing_bed_frames, ignore_index=True) if all_missing_bed_frames else pd.DataFrame()
     df_all_summary = pd.DataFrame(all_summary_rows)
     total_beds_catalog = sum(len(d["BEDS"]) for d in cat_view)
 
@@ -1388,6 +1667,7 @@ def _compute_daily_packs_cached(
         df_all_missing_kq,
         df_all_gaps,
         df_all_sl_warn,
+        df_all_missing_bed,
         df_all_summary,
         total_beds_catalog,
     )
@@ -1450,10 +1730,11 @@ def page_bed_management(ref_path, admin=True, render_kpi_fn=None, show_uploader=
                         with st.spinner("Đang lọc dữ liệu MA_NHOM = 15..."):
                             df_raw = read_input_dataframe(up_file.getvalue(), up_file.name)
                             df_bed_new = extract_bed_records(df_raw)
-                        if df_bed_new.empty:
+                            df_inpatients_new = extract_inpatient_stays(df_raw)
+                        if df_bed_new.empty and df_inpatients_new.empty:
                             st.error("❌ File vừa tải lên có **0 dòng `MA_NHOM = 15`**.")
                         else:
-                            save_bed_dataset(df_bed_new, up_file.name)
+                            save_bed_dataset(df_bed_new, up_file.name, df_inpatients=df_inpatients_new)
                             st.session_state.pop("bed_applied_filter", None)
                             st.session_state.pop("bed_selected_day", None)
                             st.toast(f"✅ Đã nạp {len(df_bed_new):,} dòng giường từ {up_file.name}", icon="🛏️")
@@ -1557,6 +1838,7 @@ def page_bed_management(ref_path, admin=True, render_kpi_fn=None, show_uploader=
         df_all_missing_kq,
         df_all_gaps,
         df_all_sl_warn,
+        df_all_missing_bed,
         df_all_summary,
         total_beds_catalog,
     ) = _compute_daily_packs_cached(
@@ -1656,7 +1938,13 @@ def page_bed_management(ref_path, admin=True, render_kpi_fn=None, show_uploader=
                 else:
                     st_txt = "✅ Không trùng"
 
+                day_missing_bed_cnt = len(pack["missing_bed"])
+                day_total_inpatients = day_actual_bn + day_missing_bed_cnt
+                day_pct = (day_total_inpatients / day_total_pd * 100) if day_total_pd else 0.0
+
                 extra_bits = []
+                if day_missing_bed_cnt > 0:
+                    extra_bits.append(f"🔴 {day_missing_bed_cnt} thiếu YL giường")
                 if not pack["unassigned"].empty:
                     extra_bits.append(f"{len(pack['unassigned'])} chưa gán")
                 if not pack["missing_kq"].empty:
@@ -1667,14 +1955,15 @@ def page_bed_management(ref_path, admin=True, render_kpi_fn=None, show_uploader=
                     extra_bits.append(f"{len(pack['sl_warn'])} ngược SL")
                 extra_s = (" | " + ", ".join(extra_bits)) if extra_bits else ""
 
-                opt_lbl = f"{date_str}  |  {st_txt}  |  BN: {day_actual_bn}/{day_total_pd} ({day_pct:.0f}%) • Trống: {day_empty_beds}{extra_s}"
+                opt_lbl = f"{date_str}  |  {st_txt}  |  Tại viện: {day_total_inpatients} (Có giường: {day_actual_bn}/{day_total_pd}, {day_pct:.0f}%) • Trống: {day_empty_beds}{extra_s}"
                 day_options.append(opt_lbl)
                 pack_by_label[opt_lbl] = (pack, has_weird_overlap_day)
 
                 overview_rows.append({
                     "Ngày": date_str,
                     "Trạng thái": st_txt,
-                    "Tổng BN / PD": f"{day_actual_bn}/{day_total_pd} ({day_pct:.0f}%)",
+                    "Tại viện (Có giường/PD)": f"{day_total_inpatients} ({day_actual_bn}/{day_total_pd} • {day_pct:.0f}%)",
+                    "Thiếu YL giường": day_missing_bed_cnt,
                     "Giường trống": day_empty_beds,
                     "Lượt trùng": pack["n_ov"],
                     "Cảnh báo khác": ", ".join(extra_bits) if extra_bits else "—",
@@ -1711,6 +2000,7 @@ def page_bed_management(ref_path, admin=True, render_kpi_fn=None, show_uploader=
             day_missing_kq = pack["missing_kq"]
             day_gaps = pack["gaps"]
             day_sl_warn = pack["sl_warn"]
+            day_missing_bed = pack["missing_bed"]
             day_empty_beds = sum(d["empty"] for d in day_depts)
 
             if has_weird_overlap_day:
@@ -1718,6 +2008,12 @@ def page_bed_management(ref_path, admin=True, render_kpi_fn=None, show_uploader=
                     f"🔴 **CẢNH BÁO BẤT THƯỜNG:** Ngày **{date_str}** vẫn còn **{day_empty_beds} giường trống** "
                     f"nhưng vẫn phát sinh nằm ghép / trùng giường!"
                 )
+
+            if not day_missing_bed.empty:
+                st.error(
+                    f"🔴 **BN đang tại viện nhưng CHƯA ĐƯỢC CẤP Y LỆNH GIƯỜNG ngày {date_str} ({len(day_missing_bed)} BN):**"
+                )
+                st.dataframe(day_missing_bed, use_container_width=True, hide_index=True)
 
             if not day_ov.empty:
                 st.markdown("**⚠️ Danh sách trùng giường / trùng giờ trong ngày:**")
@@ -1765,7 +2061,7 @@ def page_bed_management(ref_path, admin=True, render_kpi_fn=None, show_uploader=
                 st.download_button(
                     f"⬇️ Tải Excel chi tiết ngày {date_str}",
                     data=_build_excel_bytes(
-                        day_sum, day_ov, day_detail, day_unassigned, day_missing_kq, day_gaps, day_sl_warn
+                        day_sum, day_ov, day_detail, day_unassigned, day_missing_kq, day_gaps, day_sl_warn, day_missing_bed
                     ),
                     file_name=f"Giuong_{cur_d.strftime('%Y%m%d')}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1802,6 +2098,7 @@ def page_bed_management(ref_path, admin=True, render_kpi_fn=None, show_uploader=
                     df_all_missing_kq,
                     df_all_gaps,
                     df_all_sl_warn,
+                    df_all_missing_bed,
                 ),
                 file_name=f"BaoCao_Giuong_{range_start.strftime('%Y%m%d')}_{range_end.strftime('%Y%m%d')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
