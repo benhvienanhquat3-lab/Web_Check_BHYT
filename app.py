@@ -53,6 +53,17 @@ from bed_manager import (  # noqa: E402
     extract_inpatient_stays,
     save_bed_dataset,
 )
+from machine_manager import (  # noqa: E402
+    page_machine_management,
+    extract_machine_records,
+    save_machine_dataset,
+)
+from doctor_manager import (  # noqa: E402
+    page_doctor_management,
+    extract_doctor_records,
+    save_doctor_dataset,
+)
+from dashboard_manager import page_dashboard  # noqa: E402
 
 # ======================= CẤU HÌNH CHUNG =======================
 DATA_REF_DIR = os.path.join(BASE_DIR, 'data_ref')
@@ -68,8 +79,11 @@ DK_COLORS = {
     4: "#7B1FA2", 5: "#0288D1", 6: "#00796B",
 }
 
+PAGE_DASHBOARD = "📊 Dashboard Điều hành"
 PAGE_SCAN = "🔍 Soi lỗi XML3 (6 ĐK)"
 PAGE_BED = "🛏️ Sơ đồ & Kiểm tra Giường"
+PAGE_MACHINE = "🖥️ Sơ đồ & Kiểm tra Máy"
+PAGE_DOCTOR = "👨‍⚕️ Sơ đồ & Kiểm tra Bác sĩ"
 PAGE_CATALOG = "📂 Quản lý Danh mục Cổng"
 MAX_ALL_ROWS = 2000
 OPT_ALL_ROWS = f"Tất cả (≤{MAX_ALL_ROWS:,})"
@@ -253,9 +267,18 @@ def render_header():
 
 
 def render_top_channel_switcher():
-    """2 nút chuyển kênh chính ngay dưới banner Bệnh viện."""
+    """5 nút chuyển kênh chính ngay dưới banner Bệnh viện."""
     cur = st.session_state.get("active_page", PAGE_SCAN)
-    c1, c2 = st.columns(2, gap="small")
+    c0, c1, c2, c3, c4 = st.columns(5, gap="small")
+    with c0:
+        if st.button(
+            PAGE_DASHBOARD,
+            type="primary" if cur == PAGE_DASHBOARD else "secondary",
+            use_container_width=True,
+            key="nav_btn_dashboard",
+        ):
+            st.session_state["active_page"] = PAGE_DASHBOARD
+            st.rerun()
     with c1:
         if st.button(
             PAGE_SCAN,
@@ -273,6 +296,24 @@ def render_top_channel_switcher():
             key="nav_btn_bed",
         ):
             st.session_state["active_page"] = PAGE_BED
+            st.rerun()
+    with c3:
+        if st.button(
+            PAGE_MACHINE,
+            type="primary" if cur == PAGE_MACHINE else "secondary",
+            use_container_width=True,
+            key="nav_btn_machine",
+        ):
+            st.session_state["active_page"] = PAGE_MACHINE
+            st.rerun()
+    with c4:
+        if st.button(
+            PAGE_DOCTOR,
+            type="primary" if cur == PAGE_DOCTOR else "secondary",
+            use_container_width=True,
+            key="nav_btn_doctor",
+        ):
+            st.session_state["active_page"] = PAGE_DOCTOR
             st.rerun()
 
 
@@ -690,9 +731,20 @@ def build_sidebar(admin=True):
                         st.session_state['th_page'] = 0
                         st.session_state['ct_page'] = 0
                         clear_cached_exports()
+                        st.session_state.pop("dash_filter", None)
 
                         df_bed_new = extract_bed_records(df_raw)
                         df_inpatients_new = extract_inpatient_stays(df_raw)
+                        df_mach_new = extract_machine_records(df_raw)
+                        if not df_mach_new.empty:
+                            save_machine_dataset(df_mach_new, input_file.name)
+                            st.session_state.pop("mach_applied_filter", None)
+                            st.session_state.pop("mach_selected_day", None)
+                        df_doc_new = extract_doctor_records(df_raw)
+                        if not df_doc_new.empty:
+                            save_doctor_dataset(df_doc_new, input_file.name)
+                            st.session_state.pop("doc_applied_filter", None)
+                            st.session_state.pop("doc_selected_day", None)
                         now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
                         if not df_bed_new.empty or not df_inpatients_new.empty:
                             if not df_bed_new.empty:
@@ -1158,10 +1210,20 @@ def main():
     render_header()
     render_top_channel_switcher()
 
-    if page == PAGE_SCAN:
+    if page == PAGE_DASHBOARD:
+        res_dash = st.session_state.get("result")
+        if not res_dash:
+            saved_d = load_latest_result()
+            res_dash = saved_d["result"] if saved_d else None
+        page_dashboard(res_dash, attach_notes_fn=attach_notes_to_th, ref_path=ref_path)
+    elif page == PAGE_SCAN:
         page_scan(ref_path, admin=admin)
     elif page == PAGE_BED:
         page_bed_management(ref_path, admin=admin, render_kpi_fn=render_kpi_row, show_uploader=False)
+    elif page == PAGE_MACHINE:
+        page_machine_management(ref_path=ref_path, render_kpi_fn=render_kpi_row)
+    elif page == PAGE_DOCTOR:
+        page_doctor_management(ref_path=ref_path, render_kpi_fn=render_kpi_row)
     else:
         page_catalog(ref_path, admin=admin)
 
